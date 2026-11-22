@@ -9,6 +9,8 @@ pub struct SshConfigEntry {
     pub proxy_command: Option<String>,
     pub user: Option<String>,
     pub port: Option<u16>,
+    /// The host's config sets `ServerAliveInterval` or `ServerAliveCountMax`.
+    pub sets_keepalive: bool,
 }
 
 pub fn expand_home(p: &str) -> String {
@@ -92,6 +94,9 @@ pub fn parse_ssh_config_str(content: &str, target_host: &str) -> SshConfigEntry 
                 if result.user.is_none() {
                     result.user = Some(val);
                 }
+            }
+            "serveraliveinterval" | "serveralivecountmax" => {
+                result.sets_keepalive = true;
             }
             "port" => {
                 if result.port.is_none()

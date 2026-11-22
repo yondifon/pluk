@@ -288,7 +288,9 @@ pub fn run() {
     };
     app.run(|app, event| {
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen { .. } = event {
+        if let tauri::RunEvent::Reopen { .. } = event
+            && !signin_window::take_reopen(app)
+        {
             show_window(app);
         }
         if let tauri::RunEvent::ExitRequested { .. } = event {

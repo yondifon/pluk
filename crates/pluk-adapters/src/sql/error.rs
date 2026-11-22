@@ -53,14 +53,20 @@ pub fn classify_sql_error(err: &AdapterError) -> SqlErrorInfo {
     if err.is_ssh_pending() {
         let named = pluk_ssh::agent_named_in(msg);
         let approve_in = named.unwrap_or("their key agent, security key, or browser");
-        let unlock = named.unwrap_or("their key agent");
+        // 1Password holds a request from an app that isn't in front and shows
+        // it only from its menu bar icon.
+        let no_prompt = match named {
+            Some("1Password") => "1Password may be holding it: they click the 1Password icon in the menu bar and choose \"SSH request waiting\"".to_string(),
+            Some(agent) => format!("they should unlock {agent}"),
+            None => "they should unlock their key agent".to_string(),
+        };
         let retry = pluk_ssh::SSH_RETRY_AFTER_SECS;
         let wait = pluk_ssh::SSH_CONNECT_WAIT_MS / 1000;
         return SqlErrorInfo {
             category: SqlErrorCategory::PendingApproval,
             message: "SSH connection is waiting on an approval.".to_string(),
             hint: Some(format!(
-                "Ask the user to approve the sign-in in {approve_in}. Retry in about {retry} seconds; the retry waits up to {wait} seconds for the approval. Pluk keeps connecting meanwhile. If the user sees no prompt, they should unlock {unlock}."
+                "Ask the user to approve the sign-in in {approve_in}. Retry in about {retry} seconds; the retry waits up to {wait} seconds for the approval. Pluk keeps connecting meanwhile. If the user sees no prompt, {no_prompt}."
             )),
             code: code.unwrap_or_else(|| "SSH_CONNECT_PENDING".to_string()),
         };

@@ -27,7 +27,10 @@ pub const CONTROL_CMD_TIMEOUT_MS: u64 = 10_000;
 pub const MASTER_POLL_MS: u64 = 30_000;
 pub const READINESS_TIMEOUT_MS: u64 = 15_000;
 pub const CONNECT_RETRY_DELAYS_MS: &[u64] = &[2_000, 4_000, 8_000];
-const FOREGROUND_SETTLE_MS: u64 = 300;
+/// 1Password drops a sign request nobody answers after 60 seconds. An agent
+/// failure after this long means a person saw the prompt and did not approve,
+/// so another attempt would only take focus from them again.
+const PROMPT_UNANSWERED: Duration = Duration::from_secs(50);
 
 /// Template uses `%C` hash token so the full path stays under the 104-byte
 /// `sun_path` limit (see `pluk_core::platform::ssh_control_dir`).
@@ -129,6 +132,13 @@ fn exhausted_error(attempts: u32, elapsed: Duration, last: &SshError) -> SshErro
     ))
 }
 
+fn unanswered_error(agent: Option<&str>) -> SshError {
+    let agent = agent.unwrap_or("your key agent");
+    SshError::Tunnel(format!(
+        "Nobody approved the SSH sign-in in {agent} before it timed out. Retry when someone can approve it."
+    ))
+}
+
 /// The args that identify one master: they feed `%C`, so every command that has
 /// to find the same socket must pass them.
 fn master_target(
@@ -213,21 +223,25 @@ async fn run_ssh_command(args: &[String], timeout_ms: u64) -> (i32, String) {
 }
 
 /// How a master starts: in the background, shared, and kept after its last use.
-fn master_options() -> Vec<String> {
-    [
+/// Keepalive values in the host's own ssh config win over Pluk's, so a
+/// longer setting there keeps the master through sleep and short network drops.
+fn master_options(host_sets_keepalive: bool) -> Vec<String> {
+    let mut options = [
         "-N",
         "-f",
         "-o",
         "ControlMaster=auto",
         "-o",
         &format!("ControlPersist={CONTROL_PERSIST}"),
-        "-o",
-        "ServerAliveInterval=10",
-        "-o",
-        "ServerAliveCountMax=2",
     ]
     .map(str::to_string)
-    .to_vec()
+    .to_vec();
+    if !host_sets_keepalive {
+        options.extend(
+            ["-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2"].map(str::to_string),
+        );
+    }
+    options
 }
 
 async fn ensure_master(
@@ -262,7 +276,8 @@ async fn ensure_master(
         return Ok(());
     }
 
-    let mut args = master_options();
+    let host_config = parse_ssh_config(&config.host);
+    let mut args = master_options(host_config.sets_keepalive);
     args.extend_from_slice(target);
 
     if config.auth_type == "key"
@@ -277,6 +292,8 @@ async fn ensure_master(
     }
 
     let mut agent_name = None;
+    // Kept until `ssh` exits, so the agent stays reachable through the start.
+    let mut _relay = None;
     if config.auth_type == "agent" {
         let agent = crate::agent::resolve_live_agent(&config.host).await;
         match agent {
@@ -287,9 +304,16 @@ async fn ensure_master(
                     a.socket,
                     a.probe.state_str()
                 );
+                // Fall back to the agent itself if the relay cannot listen.
+                _relay = crate::agent_relay::start(a.socket.clone())
+                    .inspect_err(|e| eprintln!("[pluk] SSH agent relay unavailable: {e}"))
+                    .ok();
+                let socket = _relay
+                    .as_ref()
+                    .map_or(a.socket.clone(), |r| r.path().display().to_string());
                 // Quote socket path for ssh's tokenizer
                 args.push("-o".to_string());
-                args.push(format!("IdentityAgent=\"{}\"", a.socket));
+                args.push(format!("IdentityAgent=\"{socket}\""));
             }
             None => {
                 let e = crate::agent::agent_unreachable_error();
@@ -304,28 +328,9 @@ async fn ensure_master(
 
     crate::pending::note_connect_agent(&config.host, agent_name);
     // A key agent or a ProxyCommand sign-in can hold the connect for a person.
-    let waits_on_person =
-        config.auth_type == "agent" || parse_ssh_config(&config.host).proxy_command.is_some();
-    let _foreground = if config.auth_type == "agent" {
-        let held = crate::pending::hold_foreground();
-        if held.is_some() {
-            // Lets Pluk come forward before ssh asks the agent to sign.
-            tokio::time::sleep(Duration::from_millis(FOREGROUND_SETTLE_MS)).await;
-        }
-        held
-    } else {
-        None
-    };
-    let start = run_ssh_command(&args, timeout_ms);
-    tokio::pin!(start);
-    let (code, stderr) = if waits_on_person {
-        tokio::select! {
-            result = &mut start => result,
-            _ = notice.after_wait(agent_name) => start.await,
-        }
-    } else {
-        start.await
-    };
+    let waits_on_person = config.auth_type == "agent" || host_config.proxy_command.is_some();
+    let (code, stderr) =
+        with_notice(run_ssh_command(&args, timeout_ms), waits_on_person, notice, agent_name).await;
     if code != 0 {
         let msg = if stderr.is_empty() {
             format!("ssh master failed (exit {code})")
@@ -335,6 +340,23 @@ async fn ensure_master(
         return Err(SshError::Tunnel(msg));
     }
     Ok(())
+}
+
+/// Tell the user the connect is waiting once it runs long, then keep waiting.
+async fn with_notice<T>(
+    start: impl std::future::Future<Output = T>,
+    waits_on_person: bool,
+    notice: &ApprovalNotice<'_>,
+    agent_name: Option<&str>,
+) -> T {
+    tokio::pin!(start);
+    if !waits_on_person {
+        return start.await;
+    }
+    tokio::select! {
+        result = &mut start => result,
+        _ = notice.after_wait(agent_name) => start.await,
+    }
 }
 
 async fn reserve_local_port() -> std::io::Result<u16> {
@@ -602,6 +624,7 @@ pub async fn open_ssh_tunnel_via_openssh(
                 break;
             }
             attempts_run = attempt;
+            let attempt_started = std::time::Instant::now();
             match open_openssh_tunnel(
                 &config,
                 &ssh_config,
@@ -616,6 +639,9 @@ pub async fn open_ssh_tunnel_via_openssh(
                 Err(e) => {
                     if e.is_final() {
                         return Err(e);
+                    }
+                    if e.is_agent_retryable() && attempt_started.elapsed() >= PROMPT_UNANSWERED {
+                        return Err(unanswered_error(crate::pending::connect_agent(&config.host)));
                     }
                     if attempt < attempts && e.is_retryable() {
                         let delay_ms = CONNECT_RETRY_DELAYS_MS[(attempt - 1) as usize];
@@ -714,7 +740,7 @@ mod tests {
 
     #[test]
     fn a_master_outlives_an_hour_of_no_queries() {
-        let options = master_options();
+        let options = master_options(false);
         let persist = options
             .iter()
             .find_map(|option| option.strip_prefix("ControlPersist="))
@@ -722,6 +748,17 @@ mod tests {
         // A pooled connection closes after 5 idle minutes. The master must
         // still be up after a long pause, or the next call asks for a new approval.
         assert!(persist_seconds(persist) >= 3600, "ControlPersist={persist}");
+    }
+
+    #[test]
+    fn host_keepalive_in_ssh_config_is_not_overridden() {
+        let config = "Host *\n  IdentityAgent ~/agent.sock\n\nHost db-bastion\n  ServerAliveCountMax 2147000\n";
+        // Options passed with -o beat the config file, so Pluk's short
+        // keepalive would close the master after a short sleep.
+        let own = master_options(crate::config::parse_ssh_config_str(config, "db-bastion").sets_keepalive);
+        assert!(!own.iter().any(|option| option.starts_with("ServerAlive")), "{own:?}");
+        let other = master_options(crate::config::parse_ssh_config_str(config, "other-host").sets_keepalive);
+        assert!(other.contains(&"ServerAliveCountMax=2".to_string()), "{other:?}");
     }
 
     #[test]

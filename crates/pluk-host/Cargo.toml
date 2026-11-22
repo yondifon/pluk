@@ -33,13 +33,16 @@ libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
   "std",
+  "libc",
   "NSApplication",
   "NSButton",
   "NSControl",
   "NSResponder",
+  "NSRunningApplication",
   "NSStatusBarButton",
   "NSView",
   "NSWindow",
+  "NSWorkspace",
 ] }
 
 [features]
