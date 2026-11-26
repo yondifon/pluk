@@ -7,7 +7,7 @@
  */
 
 /** Where a tool stands between what the server offers and what the user approved. */
-export type ProxyToolState = "new" | "approved" | "changed" | "missing";
+export type ProxyToolState = "new" | "approved" | "changed" | "rejected" | "missing";
 
 export type SignInKind = "none" | "token" | "oauth";
 
@@ -36,6 +36,9 @@ export interface ProxyToolRow {
   name: string;
   label: string;
   description: string;
+  previousDescription?: string | null;
+  schema?: unknown;
+  previousSchema?: unknown | null;
   category: string;
   state: ProxyToolState;
   present: boolean;
@@ -46,8 +49,9 @@ export interface ProxyToolRow {
 const STATE_RANK: Record<ProxyToolState, number> = {
   changed: 0,
   new: 1,
-  approved: 2,
-  missing: 3,
+  rejected: 2,
+  approved: 3,
+  missing: 4,
 };
 
 /** Names the imported tools to turn off that the server has not listed yet. */
@@ -71,6 +75,8 @@ export function stateBadge(state: ProxyToolState): string | null {
       return "New";
     case "changed":
       return "Changed";
+    case "rejected":
+      return "Rejected";
     case "missing":
       return "Unavailable";
     case "approved":
@@ -82,7 +88,9 @@ export function stateBadge(state: ProxyToolState): string | null {
 export function stateNote(state: ProxyToolState): string | null {
   switch (state) {
     case "changed":
-      return "This tool changed. Read what it does now, then turn it back on.";
+      return "This tool changed. Review the changes before you approve or reject it.";
+    case "rejected":
+      return "This version stays blocked. Review it again if you want to approve it.";
     case "missing":
       return "This server no longer offers this tool.";
     case "new":

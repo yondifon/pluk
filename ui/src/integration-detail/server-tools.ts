@@ -28,6 +28,31 @@ function line(text: string, className: string): HTMLParagraphElement {
   return el;
 }
 
+function schemaChanges(previous: unknown, current: unknown): string[] {
+  const flatten = (value: unknown, prefix = ""): Map<string, string> => {
+    const entries = new Map<string, string>();
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      for (const [key, child] of Object.entries(value)) {
+        for (const [path, item] of flatten(child, prefix ? `${prefix}.${key}` : key)) entries.set(path, item);
+      }
+    } else if (Array.isArray(value)) {
+      entries.set(prefix || "$", JSON.stringify(value));
+    } else entries.set(prefix || "$", JSON.stringify(value) ?? String(value));
+    return entries;
+  };
+  const before = flatten(previous);
+  const after = flatten(current);
+  const changed = [...new Set([...before.keys(), ...after.keys()])]
+    .filter((path) => before.get(path) !== after.get(path))
+    .sort();
+  const lines = changed.slice(0, 5).flatMap((path) => [
+    ...(before.has(path) ? [`− ${path}: ${before.get(path)}`] : []),
+    ...(after.has(path) ? [`+ ${path}: ${after.get(path)}`] : []),
+  ]);
+  if (changed.length > 5) lines.push("…more changes");
+  return lines;
+}
+
 function card(title: string): { el: HTMLElement; body: HTMLElement } {
   const el = createCard(title);
   const body = document.createElement("div");
@@ -186,6 +211,25 @@ export function mountServerTools(
       ?.focus();
   }
 
+  async function approve(names: string[]): Promise<void> {
+    const result = await call<{ tools: ProxyToolRow[] }>(integration.id, "POST", "/proxy/approve", { names });
+    if (!alive) return;
+    if (result.ok) rows = result.value.tools;
+    else toast.error("Pluk could not approve these tools", { description: result.error });
+    render();
+  }
+
+  async function reject(name: string): Promise<void> {
+    const result = await call<{ tools: ProxyToolRow[] }>(integration.id, "POST", "/proxy/reject", { names: [name] });
+    if (!alive) return;
+    if (result.ok) {
+      rows = result.value.tools;
+      const before = integration.toolConfig[name];
+      integration.toolConfig[name] = { enabled: false, settings: before?.settings ?? {} };
+    } else toast.error("Pluk could not reject this tool", { description: result.error });
+    render();
+  }
+
   function statusBadge(status: SignInStatus): HTMLElement {
     const settled = status === "connected";
     const badge = createBadge(settled ? "Signed in" : "Not signed in");
@@ -259,7 +303,7 @@ export function mountServerTools(
   }
 
   function toolControl(row: ProxyToolRow): HTMLElement | null {
-    if (row.state === "missing") return null;
+    if (row.state === "missing" || row.state === "changed" || row.state === "rejected") return null;
     const toggle = document.createElement("input");
     toggle.type = "checkbox";
     toggle.checked = isOn(row);
@@ -307,6 +351,42 @@ export function mountServerTools(
     body.appendChild(desc);
     const note = stateNote(row.state);
     if (note) body.appendChild(line(note, "tool-summary"));
+    if (row.state === "changed" || row.state === "rejected") {
+      const diff = document.createElement("details");
+      diff.className = "tool-change-diff";
+      diff.open = true;
+      const summary = document.createElement("summary");
+      summary.textContent = "Review changes";
+      diff.appendChild(summary);
+      if (row.state === "changed" && row.previousDescription == null && row.previousSchema == null) {
+        diff.append(line("Earlier version isn't available. Review the current details before approving.", "tool-summary"));
+      }
+      if (row.previousDescription != null) {
+        if (row.previousDescription !== row.description) {
+          diff.append(line(`Before: ${row.previousDescription || "No description"}`, "tool-summary"));
+          diff.append(line(`Now: ${row.description || "No description"}`, "tool-summary"));
+        } else diff.append(line("Description unchanged.", "tool-summary"));
+      }
+      const changes = row.previousSchema == null ? [] : schemaChanges(row.previousSchema, row.schema);
+      if (changes.length) {
+        diff.append(line("Input schema changed", "tool-summary"));
+        const schemaDiff = document.createElement("pre");
+        schemaDiff.className = "tool-schema-diff";
+        schemaDiff.textContent = changes.join("\n");
+        diff.appendChild(schemaDiff);
+      } else if (row.previousSchema != null) diff.append(line("Input schema unchanged.", "tool-summary"));
+      body.appendChild(diff);
+      const accept = createButton(row.state === "changed" ? "Approve change" : "Approve tool", {
+        variant: "primary",
+        onClick: () => void working(() => approve([row.name])),
+      });
+      accept.disabled = busy;
+      if (row.state === "changed") {
+        const decline = createButton("Reject change", { onClick: () => void working(() => reject(row.name)) });
+        decline.disabled = busy;
+        body.appendChild(actionRow(accept, decline));
+      } else body.appendChild(actionRow(accept));
+    }
     el.appendChild(body);
     return el;
   }
@@ -363,6 +443,15 @@ export function mountServerTools(
     tools.body.appendChild(line(`${live} of ${rows.length} tools available to the agent.`, "hint"));
 
     for (const row of orderedProxyTools(rows)) tools.body.appendChild(toolRow(row));
+    const changed = rows.filter((row) => row.state === "changed");
+    if (changed.length) {
+      const approveAll = createButton(`Approve all changes (${changed.length})`, {
+        variant: "primary",
+        onClick: () => void working(() => approve(changed.map((row) => row.name))),
+      });
+      approveAll.disabled = busy;
+      tools.body.appendChild(actionRow(approveAll));
+    }
     tools.body.appendChild(actionRow(refreshButton("Check for new tools")));
   }
 

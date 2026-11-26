@@ -29,6 +29,18 @@ function host(auth: SignIn, tools: Row[]) {
                 : row,
             );
           }
+          if (subpath.endsWith("/proxy/approve")) {
+            const body = JSON.parse(String(args.body)) as { names: string[] };
+            state.tools = state.tools.map((row) =>
+              body.names.includes(row.name) ? { ...row, state: "approved" } : row,
+            );
+          }
+          if (subpath.endsWith("/proxy/reject")) {
+            const body = JSON.parse(String(args.body)) as { names: string[] };
+            state.tools = state.tools.map((row) =>
+              body.names.includes(row.name) ? { ...row, state: "rejected" } : row,
+            );
+          }
           return { status: 200, body: { tools: state.tools } };
         },
       },
@@ -42,6 +54,9 @@ function tool(name: string, state: string, category: string) {
     name,
     label: name[0].toUpperCase() + name.slice(1),
     description: `What ${name} does`,
+    previousDescription: state === "changed" ? `Old ${name} description` : null,
+    schema: { type: "object", properties: { current: { type: "string" } } },
+    previousSchema: state === "changed" ? { type: "object", properties: { old: { type: "string" } } } : null,
     category,
     state,
     present: state !== "missing",
@@ -148,24 +163,55 @@ describe("mountServerTools", () => {
     expect(ticks(root)[0].checked).toBe(false);
   });
 
-  test("a changed tool comes back unticked, and ticking it pins what it does now", async () => {
+  test("a changed tool shows its diff and can be approved without changing its settings", async () => {
     const { root, calls, conn, settled } = mount(signedIn, [tool("moved", "changed", "write")]);
-    conn.toolConfig.moved = { enabled: true, settings: {} };
+    conn.toolConfig.moved = { enabled: true, settings: { mode: "safe" } };
     await settled;
 
-    const [tick] = ticks(root);
-    expect(tick.checked).toBe(false);
-    expect(root.textContent).toContain("This tool changed. Read what it does now, then turn it back on.");
+    expect(ticks(root)).toHaveLength(0);
+    expect(root.textContent).toContain("Review changes");
+    expect(root.textContent).toContain("Input schema changed");
+    expect(root.querySelector("details")?.open).toBe(true);
     expect(root.textContent).toContain("0 of 1 tools available to the agent.");
 
-    tick.checked = true;
-    tick.dispatchEvent(new Event("change"));
+    [...root.querySelectorAll("button")].find((button) => button.textContent === "Approve change")?.click();
     await settle();
 
-    const enable = calls.find((c) => String(c.subpath ?? "").endsWith("/proxy/enable"));
-    expect(JSON.parse(String(enable?.body))).toEqual({ names: ["moved"], enabled: true });
+    const approve = calls.find((c) => String(c.subpath ?? "").endsWith("/proxy/approve"));
+    expect(JSON.parse(String(approve?.body))).toEqual({ names: ["moved"] });
+    expect(conn.toolConfig.moved).toEqual({ enabled: true, settings: { mode: "safe" } });
     expect(root.querySelector(".tool-row .ui-badge")).toBeNull();
     expect(ticks(root)[0].checked).toBe(true);
+  });
+
+  test("one action approves every changed tool and keeps each tool's settings", async () => {
+    const rows = Array.from({ length: 8 }, (_, index) => tool(`tool_${index}`, "changed", "read"));
+    const { root, calls, conn, settled } = mount(signedIn, rows);
+    for (const row of rows) conn.toolConfig[row.name] = { enabled: true, settings: { limit: "10" } };
+    await settled;
+
+    const action = [...root.querySelectorAll("button")].find((button) => button.textContent?.startsWith("Approve all changes"));
+    action?.click();
+    await settle();
+
+    const approve = calls.find((call) => String(call.subpath ?? "").endsWith("/proxy/approve"));
+    expect(JSON.parse(String(approve?.body)).names).toHaveLength(8);
+    expect(Object.values(conn.toolConfig).every((config) => config.enabled && config.settings.limit === "10")).toBe(true);
+    expect(root.textContent).toContain("8 of 8 tools available to the agent.");
+  });
+
+  test("rejecting one change leaves that tool off", async () => {
+    const { root, calls, conn, settled } = mount(signedIn, [tool("changed", "changed", "write")]);
+    conn.toolConfig.changed = { enabled: true, settings: { mode: "safe" } };
+    await settled;
+
+    [...root.querySelectorAll("button")].find((button) => button.textContent === "Reject change")?.click();
+    await settle();
+
+    expect(calls.some((call) => String(call.subpath ?? "").endsWith("/proxy/reject"))).toBe(true);
+    expect(conn.toolConfig.changed).toEqual({ enabled: false, settings: { mode: "safe" } });
+    expect(ticks(root)).toHaveLength(0);
+    expect(root.textContent).toContain("Rejected");
   });
 
   test("a server Pluk can reach with nothing listed is asked exactly once", async () => {
