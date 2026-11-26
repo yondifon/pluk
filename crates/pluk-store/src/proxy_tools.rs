@@ -35,6 +35,8 @@ pub enum ToolState {
     Approved,
     /// Approved earlier, but upstream now describes it differently.
     Changed,
+    /// The owner rejected this exact upstream definition.
+    Rejected,
     /// Upstream stopped listing it.
     Missing,
 }
@@ -49,6 +51,9 @@ pub struct ProxyTool {
     pub annotations_json: Option<String>,
     pub content_hash: String,
     pub approved_hash: Option<String>,
+    pub approved_description: Option<String>,
+    pub approved_schema_json: Option<String>,
+    pub rejected_hash: Option<String>,
     /// False once upstream stopped listing the tool; the row stays so an
     /// approval survives a server that is briefly incomplete.
     pub present: bool,
@@ -63,14 +68,17 @@ impl ProxyTool {
             return ToolState::Missing;
         }
         match &self.approved_hash {
-            None => ToolState::New,
             Some(hash) if *hash == self.content_hash => ToolState::Approved,
+            _ if self.rejected_hash.as_deref() == Some(self.content_hash.as_str()) => {
+                ToolState::Rejected
+            }
+            None => ToolState::New,
             Some(_) => ToolState::Changed,
         }
     }
 }
 
-const SELECT_FOR_INTEGRATION: &str = "SELECT integration_id, name, description, schema_json, annotations_json, content_hash, approved_hash, present, discovered_at, updated_at FROM proxy_tools WHERE integration_id = ? ORDER BY name";
+const SELECT_FOR_INTEGRATION: &str = "SELECT integration_id, name, description, schema_json, annotations_json, content_hash, approved_hash, approved_description, approved_schema_json, rejected_hash, present, discovered_at, updated_at FROM proxy_tools WHERE integration_id = ? ORDER BY name";
 
 const UPSERT: &str = "INSERT INTO proxy_tools (integration_id, name, description, schema_json, annotations_json, content_hash, present, discovered_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, 1, datetime('now'), datetime('now'))
@@ -82,9 +90,10 @@ const UPSERT: &str = "INSERT INTO proxy_tools (integration_id, name, description
          present = 1,
          updated_at = datetime('now')";
 
-const APPROVE: &str = "UPDATE proxy_tools SET approved_hash = content_hash, updated_at = datetime('now') WHERE integration_id = ? AND name = ?";
+const APPROVE: &str = "UPDATE proxy_tools SET approved_hash = content_hash, approved_description = description, approved_schema_json = schema_json, rejected_hash = NULL, updated_at = datetime('now') WHERE integration_id = ? AND name = ? AND present = 1";
 
-const REVOKE: &str = "UPDATE proxy_tools SET approved_hash = NULL, updated_at = datetime('now') WHERE integration_id = ? AND name = ?";
+const REVOKE: &str = "UPDATE proxy_tools SET approved_hash = NULL, approved_description = NULL, approved_schema_json = NULL, rejected_hash = NULL, updated_at = datetime('now') WHERE integration_id = ? AND name = ?";
+const REJECT: &str = "UPDATE proxy_tools SET rejected_hash = content_hash, updated_at = datetime('now') WHERE integration_id = ? AND name = ? AND present = 1";
 
 fn hydrate(row: &Row<'_>) -> rusqlite::Result<ProxyTool> {
     Ok(ProxyTool {
@@ -95,9 +104,12 @@ fn hydrate(row: &Row<'_>) -> rusqlite::Result<ProxyTool> {
         annotations_json: row.get(4)?,
         content_hash: row.get(5)?,
         approved_hash: row.get(6)?,
-        present: row.get(7)?,
-        discovered_at: row.get(8)?,
-        updated_at: row.get(9)?,
+        approved_description: row.get(7)?,
+        approved_schema_json: row.get(8)?,
+        rejected_hash: row.get(9)?,
+        present: row.get(10)?,
+        discovered_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
@@ -151,6 +163,10 @@ impl Store {
     /// Withdraw approval, leaving the tools listed but not callable.
     pub fn revoke_proxy_tools(&self, integration_id: &str, names: &[String]) -> Result<usize> {
         self.update_named_tools(integration_id, names, REVOKE)
+    }
+
+    pub fn reject_proxy_tools(&self, integration_id: &str, names: &[String]) -> Result<usize> {
+        self.update_named_tools(integration_id, names, REJECT)
     }
 
     fn update_named_tools(
@@ -222,8 +238,7 @@ mod tests {
             store.approve_proxy_tools(
                 "int-1",
                 &["steady".to_owned(), "edited".to_owned(), "vanishing".to_owned()],
-            )
-            .expect("approve"),
+            ).expect("approve"),
             3
         );
 
@@ -275,6 +290,35 @@ mod tests {
     }
 
     #[test]
+    fn rejecting_a_definition_keeps_it_held_until_the_server_changes_it() {
+        let (_dir, store) = temp_store();
+        store
+            .replace_proxy_tools("int-1", &[discovered("edited", "hash-v1")])
+            .expect("first snapshot");
+        store
+            .approve_proxy_tools("int-1", &["edited".to_owned()])
+            .expect("approve");
+        store
+            .replace_proxy_tools("int-1", &[discovered("edited", "hash-v2")])
+            .expect("changed snapshot");
+
+        store
+            .reject_proxy_tools("int-1", &["edited".to_owned()])
+            .expect("reject");
+        assert_eq!(
+            states(&store, "int-1"),
+            [("edited".to_owned(), ToolState::Rejected)]
+        );
+        store
+            .replace_proxy_tools("int-1", &[discovered("edited", "hash-v3")])
+            .expect("new upstream definition");
+        assert_eq!(
+            states(&store, "int-1"),
+            [("edited".to_owned(), ToolState::Changed)]
+        );
+    }
+
+    #[test]
     fn a_snapshot_belongs_to_one_integration() {
         let (_dir, store) = temp_store();
         store
@@ -289,8 +333,7 @@ mod tests {
 
         assert_eq!(states(&store, "int-1"), [("shared".to_owned(), ToolState::Approved)]);
         assert_eq!(states(&store, "int-2"), [("shared".to_owned(), ToolState::New)]);
-        assert_eq!(
-            store.approve_proxy_tools("int-1", &["absent".to_owned()]).expect("approve"),
+        assert_eq!(store.approve_proxy_tools("int-1", &["absent".to_owned()]).expect("approve"),
             0
         );
     }

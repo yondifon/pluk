@@ -36,6 +36,8 @@ const LADDER: &[Step] = &[
     migrate_v13,
     migrate_v14,
     migrate_v15,
+    migrate_v16,
+    migrate_v17,
 ];
 
 /// Bring `conn` up to the latest version.
@@ -299,6 +301,28 @@ fn migrate_v15(conn: &mut Connection) -> Result<()> {
         ",
     )?;
     tx.pragma_update(None, "user_version", 15)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Version 16: keep the last approved definition so owners can review changes.
+fn migrate_v16(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE proxy_tools ADD COLUMN approved_description TEXT;
+         ALTER TABLE proxy_tools ADD COLUMN approved_schema_json TEXT;",
+    )?;
+    tx.execute("UPDATE proxy_tools SET approved_description = description, approved_schema_json = schema_json WHERE approved_hash = content_hash", [])?;
+    tx.pragma_update(None, "user_version", 16)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Version 17: remember an owner's rejection for the exact upstream definition.
+fn migrate_v17(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch("ALTER TABLE proxy_tools ADD COLUMN rejected_hash TEXT;")?;
+    tx.pragma_update(None, "user_version", 17)?;
     tx.commit()?;
     Ok(())
 }

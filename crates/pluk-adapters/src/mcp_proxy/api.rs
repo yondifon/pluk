@@ -9,8 +9,8 @@
 use serde_json::{Map, Value, json};
 
 use pluk_store::{
-    Integration, IntegrationUpdate, ProxyTool, Store, ToolPolicy, parse_query_policy,
-    serialize_query_policy,
+    Integration, IntegrationUpdate, LogDraft, ProxyTool, Store, ToolPolicy, Verdict,
+    parse_query_policy, serialize_query_policy,
 };
 
 use crate::adapter::{ApiRequest, ApiResponse};
@@ -38,6 +38,7 @@ pub async fn handle_proxy_api(
             Some(tool_list(catalog::discover(store, conn).await))
         }
         ("POST", "approve") => Some(approve(store, conn, request.body.as_deref())),
+        ("POST", "reject") => Some(reject(store, conn, request.body.as_deref())),
         ("POST", "enable") => Some(set_enabled(store, conn, request.body.as_deref())),
         ("GET", "auth") => Some(auth(store, conn).await),
         ("POST", "oauth/start") => Some(start_sign_in(conn).await),
@@ -68,9 +69,50 @@ fn approve(store: &Store, conn: &Integration, body: Option<&str>) -> ApiResponse
     if names.is_empty() {
         return failed(400, "Choose at least one tool.");
     }
+    let present: std::collections::HashSet<String> = match catalog::snapshot(store, &conn.id) {
+        Ok(tools) => tools
+            .into_iter()
+            .filter(|tool| tool.present)
+            .map(|tool| tool.name)
+            .collect(),
+        Err(error) => return failed(502, &error.message),
+    };
+    let names: Vec<String> = names
+        .into_iter()
+        .filter(|name| present.contains(name))
+        .collect();
     match store.approve_proxy_tools(&conn.id, &names) {
-        Ok(_) => tool_list(catalog::snapshot(store, &conn.id)),
+        Ok(_) => {
+            record_tool_approvals(store, conn, &names);
+            tool_list(catalog::snapshot(store, &conn.id))
+        }
         Err(error) => failed(500, &error.to_string()),
+    }
+}
+
+fn reject(store: &Store, conn: &Integration, body: Option<&str>) -> ApiResponse {
+    let names = requested_names(&parse_body(body));
+    if names.is_empty() {
+        return failed(400, "Choose at least one tool.");
+    }
+    match store.reject_proxy_tools(&conn.id, &names) {
+        Ok(_) => {
+            if let Err(error) = switch_tools(store, &conn.id, &names, false) {
+                return failed(500, &error);
+            }
+            tool_list(catalog::snapshot(store, &conn.id))
+        }
+        Err(error) => failed(500, &error.to_string()),
+    }
+}
+
+fn record_tool_approvals(store: &Store, conn: &Integration, names: &[String]) {
+    for name in names {
+        let _ = store.create_log_entry(
+            LogDraft::new(&conn.id, &conn.name, format!("Approved tool: {name}"))
+                .with_verdict(Verdict::Allowed)
+                .with_source("tool_approval"),
+        );
     }
 }
 
@@ -206,6 +248,9 @@ fn listed_tool(tool: &ProxyTool) -> Value {
         "name": spec.name,
         "label": spec.label,
         "description": spec.description,
+        "previousDescription": tool.approved_description,
+        "schema": serde_json::from_str::<Value>(&tool.schema_json).unwrap_or(Value::Null),
+        "previousSchema": tool.approved_schema_json.as_deref().and_then(|schema| serde_json::from_str::<Value>(schema).ok()),
         "category": spec.category,
         "state": tool.state(),
         "present": tool.present,

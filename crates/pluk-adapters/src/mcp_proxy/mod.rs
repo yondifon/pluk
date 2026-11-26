@@ -456,7 +456,7 @@ fn refuse_unless_approved(store: &Store, conn: &Integration, name: &str) -> Resu
     match catalog::state_of(store, &conn.id, name) {
         ToolState::Approved => Ok(()),
         ToolState::Missing => Err(tool_gone(store, conn, name)),
-        ToolState::Changed | ToolState::New => {
+        ToolState::Changed | ToolState::New | ToolState::Rejected => {
             Err(AdapterError::new(TOOL_CHANGED).with_code(TOOL_CHANGED_CODE))
         }
     }
@@ -621,7 +621,9 @@ mod tests {
     use rmcp::{RoleServer, ServerHandler};
     use tower::ServiceExt as _;
 
-    use pluk_store::{Environment, IntegrationInput, LOG_RESPONSE_LIMIT, LogEntry};
+    use pluk_store::{
+        Environment, IntegrationInput, LOG_RESPONSE_LIMIT, LogEntry, LogRange, LogScope,
+    };
 
     use super::*;
 
@@ -1621,6 +1623,10 @@ mod tests {
         )
         .await;
         assert_eq!(approved["tools"][0]["state"], json!("approved"));
+        assert_eq!(
+            approved["tools"][0]["previousDescription"],
+            approved["tools"][0]["description"]
+        );
 
         *tools.lock().expect("tools") = vec![tool("search", "Search everything")];
         let rediscovered = call_api(&adapter, &conn, "POST", "/proxy/refresh", None).await;
@@ -1628,6 +1634,28 @@ mod tests {
 
         let listed = call_api(&adapter, &conn, "GET", "/proxy/tools", None).await;
         assert_eq!(listed["tools"][0]["state"], json!("changed"));
+        assert_eq!(
+            listed["tools"][0]["previousDescription"],
+            json!("Search the docs")
+        );
+
+        let approved_again = call_api(
+            &adapter,
+            &conn,
+            "POST",
+            "/proxy/approve",
+            Some(json!({ "names": ["search"] }).to_string()),
+        )
+        .await;
+        assert_eq!(approved_again["tools"][0]["state"], json!("approved"));
+        let log = store
+            .read_log_page(&LogScope::Connection(conn.id.clone()), LogRange::All, None)
+            .expect("activity log");
+        assert!(
+            log.entries
+                .iter()
+                .any(|entry| entry.sql == "Approved tool: search")
+        );
 
         let auth = call_api(&adapter, &conn, "GET", "/proxy/auth", None).await;
         assert_eq!(
@@ -1681,6 +1709,28 @@ mod tests {
         call_api(&adapter, &conn, "POST", "/proxy/enable", switch(true)).await;
         let changed = call_api(&adapter, &conn, "POST", "/proxy/refresh", None).await;
         assert_eq!(changed["tools"][0]["state"], json!("changed"));
+        assert!(registered(&adapter, &stored()).names().is_empty());
+
+        let rejected = call_api(
+            &adapter,
+            &conn,
+            "POST",
+            "/proxy/reject",
+            Some(json!({ "names": ["search"] }).to_string()),
+        )
+        .await;
+        assert_eq!(rejected["tools"][0]["state"], json!("rejected"));
+        assert!(registered(&adapter, &stored()).names().is_empty());
+
+        let approved = call_api(
+            &adapter,
+            &conn,
+            "POST",
+            "/proxy/approve",
+            Some(json!({ "names": ["search"] }).to_string()),
+        )
+        .await;
+        assert_eq!(approved["tools"][0]["state"], json!("approved"));
         assert!(registered(&adapter, &stored()).names().is_empty());
 
         let again = call_api(&adapter, &conn, "POST", "/proxy/enable", switch(true)).await;
