@@ -1668,6 +1668,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refresh_only_auto_approves_changes_to_enabled_tools() {
+        let (endpoint, tools) = upstream().await;
+        let (_dir, store) = store();
+        let adapter = McpProxyAdapter::new(store.clone());
+        let mut input = IntegrationInput::new("Docs server", ADAPTER_ID);
+        input.config.insert("url".into(), Value::String(endpoint));
+        let conn = store.create_integration(&input).expect("create");
+        *tools.lock().unwrap() = vec![tool("search", "Find"), tool("edit", "Edit")];
+        let refresh = || call_api(&adapter, &conn, "POST", "/proxy/refresh", None);
+        refresh().await;
+        let switch = |names: &[&str], enabled: bool| {
+            let body = json!({ "names": names, "enabled": enabled });
+            call_api(
+                &adapter,
+                &conn,
+                "POST",
+                "/proxy/enable",
+                Some(body.to_string()),
+            )
+        };
+        switch(&["search", "edit"], true).await;
+        switch(&["edit"], false).await;
+        let setting = |enabled: bool| {
+            let body = json!({ "enabled": enabled });
+            call_api(
+                &adapter,
+                &conn,
+                "POST",
+                "/proxy/keep-enabled",
+                Some(body.to_string()),
+            )
+        };
+        setting(true).await;
+        *tools.lock().unwrap() = vec![
+            tool("search", "Search everything"),
+            tool("edit", "Edit everything"),
+            tool("delete", "Delete"),
+        ];
+        refresh().await;
+        refresh().await;
+        let stored = store.integration_by_id(&conn.id).unwrap().unwrap();
+        assert_eq!(registered(&adapter, &stored).names(), ["search"]);
+        assert_eq!(
+            states(&store, &conn.id),
+            [
+                ("delete".into(), ToolState::New),
+                ("edit".into(), ToolState::Changed),
+                ("search".into(), ToolState::Approved),
+            ]
+        );
+        let listed = call_api(&adapter, &stored, "GET", "/proxy/tools", None).await;
+        assert_eq!(listed["keepChangedToolsEnabled"], true);
+        assert_eq!(
+            listed["tools"][2]["previousDescription"],
+            "Search everything"
+        );
+        let logs = logs(&store);
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].sql.contains("search"));
+        setting(false).await;
+        *tools.lock().unwrap() = vec![tool("search", "Search again")];
+        refresh().await;
+        assert!(registered(&adapter, &stored).names().is_empty());
+        client::shutdown(&conn.id);
+    }
+
+    #[tokio::test]
     async fn turning_a_tool_on_is_one_step_and_turning_it_off_keeps_it_ready() {
         let (endpoint, tools) = upstream().await;
         let (_dir, store) = store();

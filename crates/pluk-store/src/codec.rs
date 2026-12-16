@@ -46,6 +46,13 @@ pub struct QueryPolicy {
     /// before it is turned down.
     #[serde(default, skip_serializing_if = "Approvals::is_unset")]
     pub approvals: Approvals,
+    /// Allow new definitions only for MCP tools already approved and enabled.
+    #[serde(
+        default,
+        rename = "keepChangedToolsEnabled",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub keep_changed_tools_enabled: bool,
     /// Any sibling keys written by future versions, preserved on round trip.
     #[serde(flatten)]
     pub extra: Map<String, serde_json::Value>,

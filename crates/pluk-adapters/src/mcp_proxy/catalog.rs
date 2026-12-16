@@ -3,7 +3,7 @@
 //! Discovery is the only writer of the snapshot: it asks upstream what it has,
 //! hashes each tool, and replaces the rows. An approval is bound to that hash,
 //! so a tool whose description, schema or hints moved reads as changed and
-//! stops being exposed until the owner approves it again.
+//! needs fresh approval unless the owner opted into automatic approval.
 
 use std::collections::HashMap;
 use std::net::IpAddr;

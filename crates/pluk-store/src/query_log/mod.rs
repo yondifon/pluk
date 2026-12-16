@@ -287,6 +287,18 @@ impl Store {
     /// most once every fifteen minutes).
     pub fn create_log_entry(&self, draft: LogDraft) -> Result<i64> {
         let conn = self.conn.lock().expect("store lock");
+        let row = Self::insert_log_entry(&conn, draft)?;
+        drop(conn);
+        let id = row.id;
+        self.purge_if_due()?;
+        self.dispatch_activity(row);
+        Ok(id)
+    }
+
+    pub(crate) fn insert_log_entry(
+        conn: &rusqlite::Connection,
+        draft: LogDraft,
+    ) -> Result<LogActivity> {
         // `RETURNING` yields the stored row, `created_at` default included, so
         // the activity feed is fed from the write itself.
         let mut stmt = conn.prepare_cached(concat!(
@@ -294,7 +306,7 @@ impl Store {
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING ",
             activity_columns!(),
         ))?;
-        let row = stmt.query_row(
+        Ok(stmt.query_row(
             rusqlite::params![
                 draft.connection_id,
                 draft.connection_name,
@@ -308,13 +320,7 @@ impl Store {
                 draft.database,
             ],
             map_activity,
-        )?;
-        drop(stmt);
-        drop(conn);
-        let id = row.id;
-        self.purge_if_due()?;
-        self.dispatch_activity(row);
-        Ok(id)
+        )?)
     }
 
     /// Finalize an entry: verdict, reason, and optionally the packed result /
@@ -368,7 +374,7 @@ impl Store {
 
     /// Hand a written row to every subscriber. The caller supplies the row its
     /// own statement returned, so nothing is read back here.
-    fn dispatch_activity(&self, row: LogActivity) {
+    pub(crate) fn dispatch_activity(&self, row: LogActivity) {
         let feed = self.activity.lock().expect("activity feed");
         if feed.handlers.is_empty() {
             return;
