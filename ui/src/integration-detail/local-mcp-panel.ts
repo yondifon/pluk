@@ -12,6 +12,7 @@ import {
 } from "../host";
 import { createBadge, createButton, createCard } from "../primitives";
 import { toast } from "../toast";
+import { toolChanges, type ToolList } from "./tool-changes";
 import { callProxyApi as call } from "./proxy-api";
 import {
   canEnable,
@@ -128,6 +129,7 @@ export function mountLocalMcp(
   let rows: ProxyToolRow[] | null = null;
   let toolsError: string | null = null;
   let busy = false;
+  const changes = toolChanges(integration.id, working, (approved) => { rows = approved; });
   let discovered = false;
   let statusTimer: (() => void) | null = null;
 
@@ -163,12 +165,13 @@ export function mountLocalMcp(
   }
 
   async function loadTools(subpath = "/proxy/tools", method = "GET"): Promise<void> {
-    const result = await call<{ tools: ProxyToolRow[] }>(integration.id, method, subpath);
+    const result = await call<ToolList>(integration.id, method, subpath);
     if (!alive) return;
     if (!result.ok) {
       toolsError = result.error;
       return;
     }
+    changes.load(result.value);
     rows = result.value.tools;
     toolsError = null;
   }
@@ -416,6 +419,7 @@ export function mountLocalMcp(
     }
     const live = rows.filter((row) => canEnable(row.state) && (integration.toolConfig[row.name]?.enabled ?? false)).length;
     tools.body.appendChild(line(`${live} of ${rows.length} tools available to the agent.`, "hint"));
+    tools.body.append(changes.controls(rows, busy));
     for (const row of orderedProxyTools(rows)) tools.body.appendChild(toolRow(row));
     tools.body.appendChild(actionRow(refreshToolsButton("Check for new tools")));
   }

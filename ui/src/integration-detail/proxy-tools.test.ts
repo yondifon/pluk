@@ -22,7 +22,7 @@ function row(name: string, state: ProxyToolState, category = "read"): ProxyToolR
 }
 
 describe("orderedProxyTools", () => {
-  test("puts what needs a decision first, gone tools last", () => {
+  test("orders by label across all states", () => {
     const ordered = orderedProxyTools([
       row("approved_one", "approved"),
       row("missing_one", "missing"),
@@ -30,10 +30,10 @@ describe("orderedProxyTools", () => {
       row("changed_one", "changed"),
     ]);
     expect(ordered.map((r) => r.name)).toEqual([
-      "changed_one",
-      "new_one",
       "approved_one",
+      "changed_one",
       "missing_one",
+      "new_one",
     ]);
   });
 

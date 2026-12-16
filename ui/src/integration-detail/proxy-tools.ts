@@ -45,15 +45,6 @@ export interface ProxyToolRow {
   updatedAt: string;
 }
 
-/** Tools waiting on the user come first, then the settled ones, then the gone ones. */
-const STATE_RANK: Record<ProxyToolState, number> = {
-  changed: 0,
-  new: 1,
-  rejected: 2,
-  approved: 3,
-  missing: 4,
-};
-
 /** Names the imported tools to turn off that the server has not listed yet. */
 export function pendingOffNote(pending: string[] | undefined, rows: ProxyToolRow[] | null): string | null {
   const listed = new Set((rows ?? []).filter((row) => row.present).map((row) => row.name));
@@ -64,7 +55,7 @@ export function pendingOffNote(pending: string[] | undefined, rows: ProxyToolRow
 
 export function orderedProxyTools(rows: ProxyToolRow[]): ProxyToolRow[] {
   return [...rows].sort(
-    (a, b) => STATE_RANK[a.state] - STATE_RANK[b.state] || a.label.localeCompare(b.label),
+    (a, b) => a.label.localeCompare(b.label) || a.name.localeCompare(b.name),
   );
 }
 

@@ -9,7 +9,7 @@
 use serde_json::{Map, Value, json};
 
 use pluk_store::{
-    Integration, IntegrationUpdate, LogDraft, ProxyTool, Store, ToolPolicy, Verdict,
+    Integration, IntegrationUpdate, LogDraft, ProxyTool, QueryPolicy, Store, ToolPolicy, Verdict,
     parse_query_policy, serialize_query_policy,
 };
 
@@ -32,10 +32,11 @@ pub async fn handle_proxy_api(
 ) -> Option<ApiResponse> {
     let route = subpath.strip_prefix("/proxy/")?;
     match (request.method.as_str(), route) {
-        ("GET", "tools") => Some(tool_list(catalog::snapshot(store, &conn.id))),
+        ("GET", "tools") => Some(tool_list(conn, catalog::snapshot(store, &conn.id))),
+        ("POST", "keep-enabled") => Some(keep_enabled(store, conn, request.body.as_deref())),
         ("POST", "refresh") => {
             probe::forget(&conn.id);
-            Some(tool_list(catalog::discover(store, conn).await))
+            Some(tool_list(conn, catalog::discover(store, conn).await))
         }
         ("POST", "approve") => Some(approve(store, conn, request.body.as_deref())),
         ("POST", "reject") => Some(reject(store, conn, request.body.as_deref())),
@@ -84,7 +85,7 @@ fn approve(store: &Store, conn: &Integration, body: Option<&str>) -> ApiResponse
     match store.approve_proxy_tools(&conn.id, &names) {
         Ok(_) => {
             record_tool_approvals(store, conn, &names);
-            tool_list(catalog::snapshot(store, &conn.id))
+            tool_list(conn, catalog::snapshot(store, &conn.id))
         }
         Err(error) => failed(500, &error.to_string()),
     }
@@ -100,7 +101,7 @@ fn reject(store: &Store, conn: &Integration, body: Option<&str>) -> ApiResponse 
             if let Err(error) = switch_tools(store, &conn.id, &names, false) {
                 return failed(500, &error);
             }
-            tool_list(catalog::snapshot(store, &conn.id))
+            tool_list(conn, catalog::snapshot(store, &conn.id))
         }
         Err(error) => failed(500, &error.to_string()),
     }
@@ -138,7 +139,7 @@ fn set_enabled(store: &Store, conn: &Integration, body: Option<&str>) -> ApiResp
         return failed(500, &error.to_string());
     }
     match switch_tools(store, &conn.id, &names, on) {
-        Ok(()) => tool_list(catalog::snapshot(store, &conn.id)),
+        Ok(()) => tool_list(conn, catalog::snapshot(store, &conn.id)),
         Err(error) => failed(500, &error),
     }
 }
@@ -146,10 +147,7 @@ fn set_enabled(store: &Store, conn: &Integration, body: Option<&str>) -> ApiResp
 /// Write the named switches into the integration's policy, leaving every
 /// sibling key and every other tool's settings as they were.
 fn switch_tools(store: &Store, id: &str, names: &[String], on: bool) -> Result<(), String> {
-    let Some(stored) = store.integration_by_id(id).map_err(|e| e.to_string())? else {
-        return Err("This integration is no longer in Pluk.".to_string());
-    };
-    let mut policy = parse_query_policy(stored.query_policy.as_deref()).unwrap_or_default();
+    let mut policy = stored_policy(store, id)?;
     for name in names {
         match policy.tools.get_mut(name) {
             Some(tool) => tool.enabled = on,
@@ -165,8 +163,34 @@ fn switch_tools(store: &Store, id: &str, names: &[String], on: bool) -> Result<(
             }
         }
     }
+    save_policy(store, id, &policy)
+}
+
+fn stored_policy(store: &Store, id: &str) -> Result<QueryPolicy, String> {
+    let Some(stored) = store.integration_by_id(id).map_err(|e| e.to_string())? else {
+        return Err("This integration is no longer in Pluk.".to_string());
+    };
+    Ok(parse_query_policy(stored.query_policy.as_deref()).unwrap_or_default())
+}
+
+fn keep_enabled(store: &Store, conn: &Integration, body: Option<&str>) -> ApiResponse {
+    let Some(enabled) = parse_body(body).get("enabled").and_then(Value::as_bool) else {
+        return failed(400, "Choose whether to keep changed tools enabled.");
+    };
+    let mut policy = match stored_policy(store, &conn.id) {
+        Ok(policy) => policy,
+        Err(error) => return failed(500, &error),
+    };
+    policy.keep_changed_tools_enabled = enabled;
+    match save_policy(store, &conn.id, &policy) {
+        Ok(()) => ApiResponse::json(200, &json!({ "keepChangedToolsEnabled": enabled })),
+        Err(error) => failed(500, &error),
+    }
+}
+
+fn save_policy(store: &Store, id: &str, policy: &QueryPolicy) -> Result<(), String> {
     let update = IntegrationUpdate {
-        query_policy: Some(Some(serialize_query_policy(&policy))),
+        query_policy: Some(Some(serialize_query_policy(policy))),
         ..Default::default()
     };
     store
@@ -232,11 +256,19 @@ fn requested_names(body: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn tool_list(tools: Result<Vec<ProxyTool>, AdapterError>) -> ApiResponse {
+fn tool_list(conn: &Integration, tools: Result<Vec<ProxyTool>, AdapterError>) -> ApiResponse {
     match tools {
         Ok(tools) => {
             let tools: Vec<Value> = tools.iter().map(listed_tool).collect();
-            ApiResponse::json(200, &json!({ "ok": true, "tools": tools }))
+            let policy = parse_query_policy(conn.query_policy.as_deref()).unwrap_or_default();
+            ApiResponse::json(
+                200,
+                &json!({
+                    "ok": true,
+                    "tools": tools,
+                    "keepChangedToolsEnabled": policy.keep_changed_tools_enabled,
+                }),
+            )
         }
         Err(error) => failed(502, &error.message),
     }

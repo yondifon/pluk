@@ -1,16 +1,8 @@
-//! The tool snapshot of an upstream MCP server (`proxy_tools` table).
-//!
-//! Discovery talks to the upstream server and writes what it found here;
-//! registration reads it back synchronously. Nothing an upstream server
-//! offers is exposed to agents until the user approves that exact tool, so an
-//! approval is bound to a content hash: the same name coming back with a new
-//! description or schema reads as [`ToolState::Changed`] until approved again.
-
-use rusqlite::{Row, params};
+use rusqlite::{OptionalExtension, Row, params};
 use serde::Serialize;
 
-use crate::Store;
 use crate::error::Result;
+use crate::{LogDraft, Store, Verdict, parse_query_policy};
 
 /// One tool as the upstream server just described it. `content_hash` covers
 /// name, description, schema and annotations, and is computed by the caller —
@@ -113,6 +105,54 @@ fn hydrate(row: &Row<'_>) -> rusqlite::Result<ProxyTool> {
     })
 }
 
+// The owner can disable a tool or automatic approval while discovery is in flight.
+fn approve_changes(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Vec<crate::LogActivity>> {
+    let integration = tx
+        .query_row(
+            "SELECT name, query_policy FROM integrations WHERE id = ?",
+            [id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?;
+    let Some((name, raw)) = integration else {
+        return Ok(vec![]);
+    };
+    let Some(policy) = parse_query_policy(raw.as_deref()) else {
+        return Ok(vec![]);
+    };
+    if !policy.keep_changed_tools_enabled {
+        return Ok(vec![]);
+    }
+
+    let mut changed = Vec::new();
+    let mut select = tx.prepare_cached(SELECT_FOR_INTEGRATION)?;
+    for row in select.query_map([id], hydrate)? {
+        let tool = row?;
+        if tool.state() != ToolState::Changed {
+            continue;
+        }
+        if policy
+            .tools
+            .get(&tool.name)
+            .is_some_and(|switch| switch.enabled)
+        {
+            changed.push(tool.name);
+        }
+    }
+
+    let mut activity = Vec::new();
+    let mut approve = tx.prepare_cached(APPROVE)?;
+    for tool in changed {
+        approve.execute(params![id, tool])?;
+        let message = format!("Automatically approved changed tool: {tool}");
+        let draft = LogDraft::new(id, &name, message)
+            .with_verdict(Verdict::Allowed)
+            .with_source("tool_approval");
+        activity.push(Store::insert_log_entry(tx, draft)?);
+    }
+    Ok(activity)
+}
+
 impl Store {
     pub fn list_proxy_tools(&self, integration_id: &str) -> Result<Vec<ProxyTool>> {
         let conn = self.conn.lock().expect("store lock");
@@ -121,11 +161,6 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Replace the snapshot with what discovery just saw, in one transaction.
-    ///
-    /// Approvals survive: a tool that comes back unchanged stays approved, one
-    /// that comes back different reads as [`ToolState::Changed`], and one that
-    /// is gone is marked absent rather than deleted.
     pub fn replace_proxy_tools(
         &self,
         integration_id: &str,
@@ -150,7 +185,15 @@ impl Store {
                 ])?;
             }
         }
+        let activity = approve_changes(&tx, integration_id)?;
         tx.commit()?;
+        drop(conn);
+        if !activity.is_empty() {
+            self.purge_if_due()?;
+            for row in activity {
+                self.dispatch_activity(row);
+            }
+        }
         Ok(())
     }
 

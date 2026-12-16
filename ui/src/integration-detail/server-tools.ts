@@ -2,6 +2,7 @@ import { invoke } from "../host";
 import { confirmModal } from "../modal";
 import { createBadge, createButton, createCard } from "../primitives";
 import { toast } from "../toast";
+import { toolChanges, type ToolList } from "./tool-changes";
 import { callProxyApi as call } from "./proxy-api";
 import {
   awaitingSignIn,
@@ -88,6 +89,7 @@ export function mountServerTools(
   let rows: ProxyToolRow[] | null = null;
   let toolsError: string | null = null;
   let busy = false;
+  const changes = toolChanges(integration.id, working, (approved) => { rows = approved; });
   let waitingForBrowser = false;
   let discovered = false;
   let stopPoll: (() => void) | null = null;
@@ -100,12 +102,13 @@ export function mountServerTools(
   }
 
   async function loadTools(subpath = "/proxy/tools", method = "GET"): Promise<void> {
-    const result = await call<{ tools: ProxyToolRow[] }>(integration.id, method, subpath);
+    const result = await call<ToolList>(integration.id, method, subpath);
     if (!alive) return;
     if (!result.ok) {
       toolsError = result.error;
       return;
     }
+    changes.load(result.value);
     rows = result.value.tools;
     toolsError = null;
   }
@@ -209,14 +212,6 @@ export function mountServerTools(
     [...tools.body.querySelectorAll<HTMLInputElement>("input[data-tool]")]
       .find((tick) => tick.dataset.tool === name)
       ?.focus();
-  }
-
-  async function approve(names: string[]): Promise<void> {
-    const result = await call<{ tools: ProxyToolRow[] }>(integration.id, "POST", "/proxy/approve", { names });
-    if (!alive) return;
-    if (result.ok) rows = result.value.tools;
-    else toast.error("Pluk could not approve these tools", { description: result.error });
-    render();
   }
 
   async function reject(name: string): Promise<void> {
@@ -367,18 +362,18 @@ export function mountServerTools(
           diff.append(line(`Now: ${row.description || "No description"}`, "tool-summary"));
         } else diff.append(line("Description unchanged.", "tool-summary"));
       }
-      const changes = row.previousSchema == null ? [] : schemaChanges(row.previousSchema, row.schema);
-      if (changes.length) {
+      const schemaDiffLines = row.previousSchema == null ? [] : schemaChanges(row.previousSchema, row.schema);
+      if (schemaDiffLines.length) {
         diff.append(line("Input schema changed", "tool-summary"));
         const schemaDiff = document.createElement("pre");
         schemaDiff.className = "tool-schema-diff";
-        schemaDiff.textContent = changes.join("\n");
+        schemaDiff.textContent = schemaDiffLines.join("\n");
         diff.appendChild(schemaDiff);
       } else if (row.previousSchema != null) diff.append(line("Input schema unchanged.", "tool-summary"));
       body.appendChild(diff);
       const accept = createButton(row.state === "changed" ? "Approve change" : "Approve tool", {
         variant: "primary",
-        onClick: () => void working(() => approve([row.name])),
+        onClick: () => void working(() => changes.approve([row.name])),
       });
       accept.disabled = busy;
       if (row.state === "changed") {
@@ -442,16 +437,8 @@ export function mountServerTools(
     const live = rows.filter(isOn).length;
     tools.body.appendChild(line(`${live} of ${rows.length} tools available to the agent.`, "hint"));
 
+    tools.body.append(changes.controls(rows, busy));
     for (const row of orderedProxyTools(rows)) tools.body.appendChild(toolRow(row));
-    const changed = rows.filter((row) => row.state === "changed");
-    if (changed.length) {
-      const approveAll = createButton(`Approve all changes (${changed.length})`, {
-        variant: "primary",
-        onClick: () => void working(() => approve(changed.map((row) => row.name))),
-      });
-      approveAll.disabled = busy;
-      tools.body.appendChild(actionRow(approveAll));
-    }
     tools.body.appendChild(actionRow(refreshButton("Check for new tools")));
   }
 

@@ -12,7 +12,7 @@ type Row = ReturnType<typeof tool>;
  */
 function host(auth: SignIn, tools: Row[]) {
   const calls: Array<Record<string, unknown>> = [];
-  const state = { auth, tools };
+  const state = { auth, tools, keepChangedToolsEnabled: false };
   Object.assign(window, {
     __TAURI__: {
       core: {
@@ -21,6 +21,9 @@ function host(auth: SignIn, tools: Row[]) {
           if (cmd !== "integration_api") return null;
           const subpath = String(args.subpath);
           if (subpath.includes("auth")) return { status: 200, body: { auth: state.auth } };
+          if (subpath.endsWith("/proxy/keep-enabled")) {
+            state.keepChangedToolsEnabled = JSON.parse(String(args.body)).enabled;
+          }
           if (subpath.endsWith("/proxy/enable")) {
             const body = JSON.parse(String(args.body)) as { names: string[]; enabled: boolean };
             state.tools = state.tools.map((row) =>
@@ -41,7 +44,7 @@ function host(auth: SignIn, tools: Row[]) {
               body.names.includes(row.name) ? { ...row, state: "rejected" } : row,
             );
           }
-          return { status: 200, body: { tools: state.tools } };
+          return { status: 200, body: state };
         },
       },
     },
@@ -95,34 +98,45 @@ const buttonLabels = (root: HTMLElement) =>
   [...root.querySelectorAll("button")].map((b) => b.textContent);
 
 const ticks = (root: HTMLElement) => [
-  ...root.querySelectorAll<HTMLInputElement>(".tool-head input"),
+  ...root.querySelectorAll<HTMLInputElement>(".tool-row input"),
 ];
 
 const subpaths = (calls: Array<Record<string, unknown>>) =>
   calls.map((c) => String(c.subpath ?? ""));
 
 describe("mountServerTools", () => {
-  test("shows what needs a decision first, and tells the states apart", async () => {
+  test("automatic approval survives reopening and leaves new tools off", async () => {
+    const { root, conn, settled } = mount(signedIn, [tool("search", "new", "read")]);
+    await settled;
+    const setting = () => root.querySelector<HTMLInputElement>("input:not([data-tool])")!;
+    expect(setting().checked).toBe(false);
+    for (const enabled of [true, false]) {
+      setting().click();
+      await settle();
+      mountServerTools(root, conn);
+      await settle();
+      expect(setting().checked).toBe(enabled);
+      expect(ticks(root)[0].checked).toBe(false);
+    }
+  });
+
+  test("checking and clearing a tool keeps every row in place", async () => {
     const { root, settled } = mount(signedIn, [
       tool("search", "new", "read"),
-      tool("edit", "approved", "write"),
+      tool("edit", "new", "write"),
       tool("old", "missing", "read"),
       tool("moved", "changed", "write"),
     ]);
     await settled;
-
-    expect([...root.querySelectorAll(".tool-name")].map((n) => n.textContent)).toEqual([
-      "Moved",
-      "Search",
-      "Edit",
-      "Old",
-    ]);
-    expect([...root.querySelectorAll(".tool-row .ui-badge")].map((b) => b.textContent)).toEqual([
-      "Changed",
-      "New",
-      "Unavailable",
-    ]);
-    expect(root.querySelector(".tool-gone")).not.toBeNull();
+    const order = () => [...root.querySelectorAll(".tool-id")].map((el) => el.textContent);
+    const edit = () => root.querySelector<HTMLInputElement>('[data-tool="edit"]')!;
+    const initial = order();
+    for (const enabled of [true, false]) {
+      edit().click();
+      await settle();
+      expect(edit().checked).toBe(enabled);
+      expect(order()).toEqual(initial);
+    }
   });
 
   test("one tick turns a tool on, and nothing else is offered", async () => {
@@ -186,18 +200,18 @@ describe("mountServerTools", () => {
 
   test("one action approves every changed tool and keeps each tool's settings", async () => {
     const rows = Array.from({ length: 8 }, (_, index) => tool(`tool_${index}`, "changed", "read"));
-    const { root, calls, conn, settled } = mount(signedIn, rows);
+    const { root, conn, state, settled } = mount(signedIn, [...rows, tool("new", "new", "read")]);
     for (const row of rows) conn.toolConfig[row.name] = { enabled: true, settings: { limit: "10" } };
     await settled;
 
-    const action = [...root.querySelectorAll("button")].find((button) => button.textContent?.startsWith("Approve all changes"));
+    const action = [...root.querySelectorAll("button")].find((button) => button.textContent?.startsWith("Approve all changed tools"));
     action?.click();
     await settle();
 
-    const approve = calls.find((call) => String(call.subpath ?? "").endsWith("/proxy/approve"));
-    expect(JSON.parse(String(approve?.body)).names).toHaveLength(8);
+    expect(ticks(root).filter((tick) => tick.checked)).toHaveLength(8);
+    expect(state.tools.find((row) => row.name === "new")?.state).toBe("new");
     expect(Object.values(conn.toolConfig).every((config) => config.enabled && config.settings.limit === "10")).toBe(true);
-    expect(root.textContent).toContain("8 of 8 tools available to the agent.");
+    expect(root.textContent).toContain("8 of 9 tools available to the agent.");
   });
 
   test("rejecting one change leaves that tool off", async () => {
