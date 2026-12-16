@@ -129,11 +129,12 @@ describe("mountServerTools", () => {
     ]);
     await settled;
     const order = () => [...root.querySelectorAll(".tool-id")].map((el) => el.textContent);
+    const edit = () => root.querySelector<HTMLInputElement>('[data-tool="edit"]')!;
     const initial = order();
     for (const enabled of [true, false]) {
-      root.querySelector<HTMLInputElement>('[data-tool="edit"]')!.click();
+      edit().click();
       await settle();
-      expect(root.querySelector<HTMLInputElement>('[data-tool="edit"]')!.checked).toBe(enabled);
+      expect(edit().checked).toBe(enabled);
       expect(order()).toEqual(initial);
     }
   });
@@ -199,7 +200,7 @@ describe("mountServerTools", () => {
 
   test("one action approves every changed tool and keeps each tool's settings", async () => {
     const rows = Array.from({ length: 8 }, (_, index) => tool(`tool_${index}`, "changed", "read"));
-    const { root, conn, settled } = mount(signedIn, [...rows, tool("new", "new", "read")]);
+    const { root, conn, state, settled } = mount(signedIn, [...rows, tool("new", "new", "read")]);
     for (const row of rows) conn.toolConfig[row.name] = { enabled: true, settings: { limit: "10" } };
     await settled;
 
@@ -208,7 +209,7 @@ describe("mountServerTools", () => {
     await settle();
 
     expect(ticks(root).filter((tick) => tick.checked)).toHaveLength(8);
-    expect(root.querySelector('[data-tool="new"]')?.closest(".tool-row")?.querySelector(".ui-badge")).not.toBeNull();
+    expect(state.tools.find((row) => row.name === "new")?.state).toBe("new");
     expect(Object.values(conn.toolConfig).every((config) => config.enabled && config.settings.limit === "10")).toBe(true);
     expect(root.textContent).toContain("8 of 9 tools available to the agent.");
   });

@@ -46,7 +46,6 @@ pub struct QueryPolicy {
     /// before it is turned down.
     #[serde(default, skip_serializing_if = "Approvals::is_unset")]
     pub approvals: Approvals,
-    /// Allow new definitions only for MCP tools already approved and enabled.
     #[serde(
         default,
         rename = "keepChangedToolsEnabled",

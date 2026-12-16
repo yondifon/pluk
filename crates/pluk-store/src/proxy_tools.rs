@@ -1,11 +1,3 @@
-//! The tool snapshot of an upstream MCP server (`proxy_tools` table).
-//!
-//! Discovery talks to the upstream server and writes what it found here;
-//! registration reads it back synchronously. Nothing an upstream server
-//! offers is exposed to agents until the user approves that exact tool, so an
-//! approval is bound to a content hash: the same name coming back with a new
-//! description or schema needs fresh approval, automatic only when opted in.
-
 use rusqlite::{OptionalExtension, Row, params};
 use serde::Serialize;
 
@@ -113,8 +105,7 @@ fn hydrate(row: &Row<'_>) -> rusqlite::Result<ProxyTool> {
     })
 }
 
-/// Read the current switches inside the snapshot transaction. Discovery may
-/// have started before the owner disabled a tool or automatic approval.
+// The owner can disable a tool or automatic approval while discovery is in flight.
 fn approve_changes(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<Vec<crate::LogActivity>> {
     let integration = tx
         .query_row(
@@ -170,11 +161,6 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Replace the snapshot with what discovery just saw, in one transaction.
-    ///
-    /// Approvals survive: a tool that comes back unchanged stays approved, one
-    /// that changes needs fresh approval, and one that
-    /// is gone is marked absent rather than deleted.
     pub fn replace_proxy_tools(
         &self,
         integration_id: &str,

@@ -3,7 +3,7 @@ import { toast } from "../toast";
 import { callProxyApi as call } from "./proxy-api";
 import type { ProxyToolRow } from "./proxy-tools";
 
-export type ToolList = { tools: ProxyToolRow[]; keepChangedToolsEnabled?: boolean };
+export type ToolList = { tools: ProxyToolRow[]; keepChangedToolsEnabled: boolean };
 
 export function toolChanges(
   id: string,
@@ -57,7 +57,7 @@ export function toolChanges(
     approve,
     controls,
     load(list: ToolList) {
-      if (list.keepChangedToolsEnabled !== undefined) keepEnabled = list.keepChangedToolsEnabled;
+      keepEnabled = list.keepChangedToolsEnabled;
     },
   };
 }
